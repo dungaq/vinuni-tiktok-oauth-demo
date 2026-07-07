@@ -4,8 +4,8 @@ const path = require("node:path");
 const http = require("node:http");
 
 const TOKENS_COOKIE = "tt_demo_session";
-const STATE_COOKIE = "tt_demo_state";
 const STATIC_ROOT = path.join(__dirname, "static");
+const STATE_TTL_MS = 10 * 60 * 1000;
 
 function getEnv(name, fallback = "") {
   return process.env[name] || fallback;
@@ -129,6 +129,22 @@ function buildAuthUrl(config, state) {
   url.searchParams.set("state", state);
   url.searchParams.set("disable_auto_auth", "1");
   return url.toString();
+}
+
+function isValidStatePayload(payload) {
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+
+  if (typeof payload.nonce !== "string" || !payload.nonce) {
+    return false;
+  }
+
+  if (typeof payload.createdAt !== "number") {
+    return false;
+  }
+
+  return Date.now() - payload.createdAt <= STATE_TTL_MS;
 }
 
 async function exchangeCodeForToken(config, code) {
@@ -430,14 +446,15 @@ async function handleRequest(request, response) {
       return;
     }
 
-    const state = crypto.randomBytes(24).toString("hex");
-    const signedState = encodeSignedPayload({ value: state, createdAt: Date.now() }, config.sessionSecret);
-    redirect(response, buildAuthUrl(config, state), {
-      "Set-Cookie": makeCookie(STATE_COOKIE, signedState, {
-        maxAge: 600,
-        secure: isSecure
-      })
-    });
+    const signedState = encodeSignedPayload(
+      {
+        nonce: crypto.randomBytes(24).toString("hex"),
+        createdAt: Date.now()
+      },
+      config.sessionSecret
+    );
+
+    redirect(response, buildAuthUrl(config, signedState));
     return;
   }
 
@@ -456,9 +473,9 @@ async function handleRequest(request, response) {
 
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state");
-    const signedState = decodeSignedPayload(cookies[STATE_COOKIE], config.sessionSecret);
+    const signedState = decodeSignedPayload(state, config.sessionSecret);
 
-    if (!code || !state || !signedState || signedState.value !== state) {
+    if (!code || !state || !isValidStatePayload(signedState)) {
       send(
         response,
         400,
@@ -491,13 +508,10 @@ async function handleRequest(request, response) {
 
       const signedSession = encodeSignedPayload(sessionPayload, config.sessionSecret);
       redirect(response, "/", {
-        "Set-Cookie": [
-          makeCookie(TOKENS_COOKIE, signedSession, {
-            maxAge: 60 * 60 * 24,
-            secure: isSecure
-          }),
-          clearCookie(STATE_COOKIE)
-        ]
+        "Set-Cookie": makeCookie(TOKENS_COOKIE, signedSession, {
+          maxAge: 60 * 60 * 24,
+          secure: isSecure
+        })
       });
     } catch (callbackError) {
       send(
@@ -515,7 +529,7 @@ async function handleRequest(request, response) {
 
   if (url.pathname === "/logout") {
     redirect(response, "/", {
-      "Set-Cookie": [clearCookie(TOKENS_COOKIE), clearCookie(STATE_COOKIE)]
+      "Set-Cookie": clearCookie(TOKENS_COOKIE)
     });
     return;
   }

@@ -249,14 +249,14 @@ function pageTemplate({ title, content }) {
 </html>`;
 }
 
-function renderHome({ config, baseUrl, session, loginError }) {
+function renderHome({ config, baseUrl, session, videos, loginError }) {
   const scopeItems = config.scope
     .split(",")
     .map((scope) => `<span class="chip">${scope}</span>`)
     .join("");
 
   const loginCard = session
-    ? renderSessionCard(session)
+    ? renderSessionCard(session, videos)
     : `
       <section class="card hero">
         <p class="eyebrow">TikTok OAuth Demo</p>
@@ -300,9 +300,9 @@ function renderHome({ config, baseUrl, session, loginError }) {
   });
 }
 
-function renderSessionCard(session) {
+function renderSessionCard(session, videoPayload) {
   const user = session.user || {};
-  const videos = session.videos?.data?.videos || [];
+  const videos = videoPayload?.data?.videos || [];
 
   const videoMarkup = videos.length
     ? `
@@ -490,10 +490,15 @@ async function handleRequest(request, response) {
     try {
       const tokenPayload = await exchangeCodeForToken(config, code);
       const userPayload = await fetchUserProfile(tokenPayload.access_token);
-      const scopeString = tokenPayload.scope || config.scope;
-      const hasVideoScope = scopeString.split(",").includes("video.list");
-      const videoPayload = hasVideoScope ? await fetchRecentVideos(tokenPayload.access_token) : null;
 
+      // Note: video list/details are intentionally NOT stored in the session
+      // cookie. Cookies are capped at ~4KB by browsers, and a handful of
+      // videos (cover_image_url, embed_link, share_url are long CDN URLs)
+      // easily blow past that limit. When that happens the browser silently
+      // drops the Set-Cookie header - the callback still redirects to "/"
+      // with a 302, but the next request has no session, so the app looks
+      // like it "bounced back to login" with no visible error.
+      // Videos are fetched fresh on each page render instead (see below).
       const sessionPayload = {
         access_token: tokenPayload.access_token,
         refresh_token: tokenPayload.refresh_token,
@@ -502,7 +507,6 @@ async function handleRequest(request, response) {
         expires_in: tokenPayload.expires_in,
         refresh_expires_in: tokenPayload.refresh_expires_in,
         user: userPayload.data?.user || {},
-        videos: videoPayload || null,
         authorized_at: new Date().toISOString()
       };
 
@@ -542,6 +546,19 @@ async function handleRequest(request, response) {
     return;
   }
 
+  let videos = null;
+  if (session) {
+    const grantedScope = session.scope || "";
+    const hasVideoScope = grantedScope.split(",").map((s) => s.trim()).includes("video.list");
+    if (hasVideoScope) {
+      try {
+        videos = await fetchRecentVideos(session.access_token);
+      } catch {
+        videos = null;
+      }
+    }
+  }
+
   const loginError = url.searchParams.get("error_message");
   send(
     response,
@@ -550,6 +567,7 @@ async function handleRequest(request, response) {
       config,
       baseUrl: getAbsoluteBase(request),
       session,
+      videos,
       loginError
     })
   );

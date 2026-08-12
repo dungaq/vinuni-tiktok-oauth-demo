@@ -4,6 +4,11 @@ const path = require("node:path");
 const http = require("node:http");
 
 const TOKENS_COOKIE = "tt_demo_session";
+// Separate cookie for the "TikTok account holder" / Accounts API flow (a
+// different TikTok app - TIKTOK_BUSINESS_CLIENT_KEY/SECRET below - from the
+// Login Kit app above). Kept in its own cookie so testing this flow never
+// clobbers a working Login Kit session, and vice versa.
+const BUSINESS_TOKENS_COOKIE = "tt_demo_business_session";
 const STATIC_ROOT = path.join(__dirname, "static");
 const STATE_TTL_MS = 10 * 60 * 1000;
 
@@ -19,6 +24,31 @@ function getConfig() {
     sessionSecret: getEnv("SESSION_SECRET", "replace-me-in-production"),
     scope: getEnv("TIKTOK_SCOPE", "user.info.basic,user.info.profile,user.info.stats"),
     port: Number.parseInt(getEnv("PORT", "3001"), 10)
+  };
+}
+
+/**
+ * Config for the "TikTok account holder authorization URL" shown on the
+ * TikTok Business Portal app's Basic Information page - a DIFFERENT app
+ * (client_key = TIKTOK_BUSINESS_APP_ID from the main project's .env) from
+ * the Login Kit app above, requesting a much larger scope set including
+ * `video.insights`/`user.insights` (not available on the Login Kit app).
+ * This is genuinely exploratory: as of this writing we have NOT confirmed
+ * what extra fields/endpoints these two scopes actually unlock - that is
+ * exactly what this route exists to find out empirically (see
+ * /business/probe below), rather than guessing field/endpoint names into
+ * the real connector ahead of time.
+ */
+function getBusinessConfig() {
+  return {
+    clientKey: getEnv("TIKTOK_BUSINESS_CLIENT_KEY"),
+    clientSecret: getEnv("TIKTOK_BUSINESS_CLIENT_SECRET"),
+    redirectUri: getEnv("TIKTOK_BUSINESS_REDIRECT_URI"),
+    sessionSecret: getEnv("SESSION_SECRET", "replace-me-in-production"),
+    scope: getEnv(
+      "TIKTOK_BUSINESS_SCOPE",
+      "user.info.basic,user.info.username,user.info.stats,user.info.profile,user.account.type,user.insights,video.list,video.insights,comment.list,comment.list.manage,video.publish,video.upload,biz.spark.auth,discovery.search.words"
+    )
   };
 }
 
@@ -232,6 +262,77 @@ async function fetchRecentVideos(accessToken) {
   return payload;
 }
 
+/**
+ * Raw, unopinionated probe against any TikTok API path, using the Business
+ * session's access token. Deliberately does NOT assume any particular
+ * endpoint or field name is correct - it just reports back exactly what
+ * TikTok returns (status code + JSON body, or the parse error if the body
+ * isn't JSON), so the real shape of an endpoint can be discovered from an
+ * actual response instead of guessed. Never throws - always resolves to a
+ * plain result object so the caller can render it either way.
+ *
+ * `authStyle` matters: the Display API (open.tiktokapis.com, what the
+ * Login Kit flow above uses) expects `Authorization: Bearer <token>`, but
+ * the "Tiktok Business API List.xlsx" endpoint catalog (Accounts category:
+ * /business/get/, /business/video/list/, /tt_user/token_info/get/, etc.)
+ * lives under business-api.tiktok.com/open_api/v1.3 and - per TikTok's own
+ * Marketing API SDK docs - expects a plain `Access-Token: <token>` header
+ * instead, no "Bearer" prefix. Whether the SAME access token from the
+ * "TikTok account holder" OAuth flow actually works against that other
+ * host/header style at all is exactly the open question this tool exists
+ * to answer - don't assume either way before seeing a real response.
+ */
+async function probeEndpoint(accessToken, { pathAndQuery, method, authStyle }) {
+  const url = pathAndQuery.startsWith("http")
+    ? pathAndQuery
+    : `https://open.tiktokapis.com${pathAndQuery.startsWith("/") ? "" : "/"}${pathAndQuery}`;
+
+  const authHeaders =
+    authStyle === "access-token"
+      ? { "Access-Token": accessToken }
+      : { Authorization: `Bearer ${accessToken}` };
+
+  try {
+    const response = await fetch(url, {
+      method: method === "POST" ? "POST" : "GET",
+      headers: {
+        ...authHeaders,
+        "Content-Type": "application/json"
+      },
+      body: method === "POST" ? JSON.stringify({}) : undefined
+    });
+
+    const rawText = await response.text();
+    let parsed = null;
+    let parseError = null;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (error) {
+      parseError = error.message;
+    }
+
+    return {
+      requestedUrl: url,
+      method: method === "POST" ? "POST" : "GET",
+      authStyle: authStyle === "access-token" ? "Access-Token" : "Authorization: Bearer",
+      status: response.status,
+      ok: response.ok,
+      body: parsed ?? rawText,
+      parseError
+    };
+  } catch (error) {
+    return {
+      requestedUrl: url,
+      method: method === "POST" ? "POST" : "GET",
+      authStyle: authStyle === "access-token" ? "Access-Token" : "Authorization: Bearer",
+      status: null,
+      ok: false,
+      body: null,
+      parseError: error.message
+    };
+  }
+}
+
 function pageTemplate({ title, content }) {
   return `<!doctype html>
 <html lang="en">
@@ -249,7 +350,7 @@ function pageTemplate({ title, content }) {
 </html>`;
 }
 
-function renderHome({ config, baseUrl, session, videos, loginError }) {
+function renderHome({ config, businessConfig, baseUrl, session, videos, businessSession, probeResult, loginError }) {
   const scopeItems = config.scope
     .split(",")
     .map((scope) => `<span class="chip">${scope}</span>`)
@@ -270,6 +371,30 @@ function renderHome({ config, baseUrl, session, videos, loginError }) {
           <a class="button" href="/login">Continue with TikTok</a>
         </div>
         ${loginError ? `<p class="error-box">${escapeHtml(loginError)}</p>` : ""}
+      </section>
+    `;
+
+  const businessScopeItems = businessConfig.scope
+    .split(",")
+    .map((scope) => `<span class="chip">${scope}</span>`)
+    .join("");
+
+  const businessCard = businessSession
+    ? renderBusinessSessionCard(businessSession, probeResult)
+    : `
+      <section class="card hero">
+        <p class="eyebrow">Exploratory - TikTok Business Portal app</p>
+        <h1>Accounts API / "TikTok account holder" flow</h1>
+        <p class="lead">
+          Separate app (TIKTOK_BUSINESS_CLIENT_KEY) with a wider scope set, including
+          <code>video.insights</code> / <code>user.insights</code> which the Login Kit app above does
+          not have. We have not yet confirmed what data these two scopes actually add - this button
+          starts that flow so we can find out from a real response instead of guessing.
+        </p>
+        <div class="chip-row">${businessScopeItems}</div>
+        <div class="button-row">
+          <a class="button" href="/business-login">Continue with TikTok (Business/Accounts API)</a>
+        </div>
       </section>
     `;
 
@@ -296,6 +421,8 @@ function renderHome({ config, baseUrl, session, videos, loginError }) {
           </dl>
         </article>
       </section>
+      <hr class="divider" />
+      ${businessCard}
     `
   });
 }
@@ -376,6 +503,100 @@ function renderSessionCard(session, videoPayload) {
   `;
 }
 
+function renderBusinessSessionCard(session, probeResult) {
+  const user = session.user || {};
+
+  const probeSection = probeResult
+    ? `
+      <article class="card">
+        <h2>Probe result</h2>
+        <dl class="meta-list">
+          <div><dt>Requested URL</dt><dd>${escapeHtml(probeResult.requestedUrl)}</dd></div>
+          <div><dt>Method</dt><dd>${escapeHtml(probeResult.method)}</dd></div>
+          <div><dt>Auth header</dt><dd>${escapeHtml(probeResult.authStyle)}</dd></div>
+          <div><dt>HTTP status</dt><dd>${probeResult.status ?? "(request failed)"}</dd></div>
+        </dl>
+        <pre class="code-block">${escapeHtml(
+          probeResult.parseError
+            ? `Could not parse response as JSON: ${probeResult.parseError}\n\n${probeResult.body ?? ""}`
+            : JSON.stringify(probeResult.body, null, 2)
+        )}</pre>
+      </article>
+    `
+    : "";
+
+  return `
+    <section class="card hero">
+      <p class="eyebrow">Exploratory - TikTok Business Portal app</p>
+      <h1>Business/Accounts API authorization completed</h1>
+      <p class="lead">
+        Granted scope: <code>${escapeHtml(session.scope || "--")}</code>
+      </p>
+      <div class="button-row">
+        <a class="button" href="/business/logout">Disconnect this session</a>
+      </div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <h2>Profile (known-good /v2/user/info/ fields)</h2>
+        <dl class="meta-list">
+          <div><dt>Display name</dt><dd>${escapeHtml(user.display_name || "--")}</dd></div>
+          <div><dt>Username</dt><dd>${escapeHtml(user.username || "--")}</dd></div>
+          <div><dt>Follower count</dt><dd>${formatNumber(user.follower_count)}</dd></div>
+          <div><dt>Video count</dt><dd>${formatNumber(user.video_count)}</dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <h2>Try a raw endpoint</h2>
+        <p class="muted">
+          Full URL or path + query, any host. This calls TikTok directly with this session's access
+          token and shows the raw response - including error messages, which often name the actual
+          allowed fields/params. Nothing here is assumed correct ahead of time.
+        </p>
+        <form method="GET" action="/business/probe" class="probe-form">
+          <label>
+            URL or path + query
+            <input type="text" name="path" value="https://business-api.tiktok.com/open_api/v1.3/tt_user/token_info/get/" />
+          </label>
+          <label>
+            Method
+            <select name="method">
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+            </select>
+          </label>
+          <label>
+            Auth header
+            <select name="auth">
+              <option value="access-token">Access-Token: &lt;token&gt; (business-api.tiktok.com style)</option>
+              <option value="bearer">Authorization: Bearer &lt;token&gt; (open.tiktokapis.com style)</option>
+            </select>
+          </label>
+          <button type="submit" class="button">Send</button>
+        </form>
+        <p class="muted">
+          Presets from "Tiktok Business API List.xlsx" (Accounts category) - real endpoint paths, but
+          params/response shape unverified:
+        </p>
+        <div class="button-row">
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/tt_user/token_info/get/")}&method=GET&auth=access-token">tt_user/token_info/get (no permission needed - try first)</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/get/")}&method=GET&auth=access-token">business/get (profile - needs business_id)</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/video/list/")}&method=GET&auth=access-token">business/video/list (needs business_id)</a>
+        </div>
+        <p class="muted">Presets against the already-confirmed Display API (open.tiktokapis.com), for comparison:</p>
+        <div class="button-row">
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("/v2/video/list/?fields=id,title,create_time,view_count,like_count,comment_count,share_count")}&method=POST&auth=bearer">video/list with stats fields</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("/v2/user/info/?fields=open_id,display_name,username,follower_count,video_count,market,profile_view")}&method=GET&auth=bearer">user/info + guessed extra fields</a>
+        </div>
+      </article>
+
+      ${probeSection}
+    </section>
+  `;
+}
+
 function renderErrorPage(title, message, details = "") {
   return pageTemplate({
     title,
@@ -412,9 +633,11 @@ function readStaticFile(fileName) {
 
 async function handleRequest(request, response) {
   const config = getConfig();
+  const businessConfig = getBusinessConfig();
   const url = new URL(request.url, getAbsoluteBase(request));
   const cookies = parseCookies(request.headers.cookie);
   const session = decodeSignedPayload(cookies[TOKENS_COOKIE], config.sessionSecret);
+  const businessSession = decodeSignedPayload(cookies[BUSINESS_TOKENS_COOKIE], businessConfig.sessionSecret);
   const isSecure = (request.headers["x-forwarded-proto"] || "").includes("https");
 
   if (url.pathname === "/styles.css") {
@@ -496,8 +719,8 @@ async function handleRequest(request, response) {
       // videos (cover_image_url, embed_link, share_url are long CDN URLs)
       // easily blow past that limit. When that happens the browser silently
       // drops the Set-Cookie header - the callback still redirects to "/"
-      // with a 302, but the next request has no session, so the app looks
-      // like it "bounced back to login" with no visible error.
+      // with a 200/302, but the next request has no session, so the app
+      // looks like it "bounced back to login" with no visible error.
       // Videos are fetched fresh on each page render instead (see below).
       const sessionPayload = {
         access_token: tokenPayload.access_token,
@@ -538,6 +761,134 @@ async function handleRequest(request, response) {
     return;
   }
 
+  if (url.pathname === "/business-login") {
+    if (!businessConfig.clientKey || !businessConfig.redirectUri) {
+      send(
+        response,
+        500,
+        renderErrorPage(
+          "Missing configuration",
+          "TIKTOK_BUSINESS_CLIENT_KEY and TIKTOK_BUSINESS_REDIRECT_URI must be configured before starting this flow."
+        )
+      );
+      return;
+    }
+
+    const signedState = encodeSignedPayload(
+      {
+        nonce: crypto.randomBytes(24).toString("hex"),
+        createdAt: Date.now()
+      },
+      businessConfig.sessionSecret
+    );
+
+    redirect(response, buildAuthUrl(businessConfig, signedState));
+    return;
+  }
+
+  if (url.pathname === "/business/callback") {
+    const error = url.searchParams.get("error");
+    const errorDescription = url.searchParams.get("error_description");
+
+    if (error) {
+      send(response, 400, renderErrorPage("TikTok authorization failed", errorDescription || error));
+      return;
+    }
+
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    const signedState = decodeSignedPayload(state, businessConfig.sessionSecret);
+
+    if (!code || !state || !isValidStatePayload(signedState)) {
+      send(
+        response,
+        400,
+        renderErrorPage(
+          "Invalid callback state",
+          "The TikTok callback could not be verified. Try the login flow again."
+        )
+      );
+      return;
+    }
+
+    try {
+      const tokenPayload = await exchangeCodeForToken(businessConfig, code);
+      // Same known-good /v2/user/info/ fields as the Login Kit flow - this
+      // just confirms the new app/token works at all before anyone tries
+      // the exploratory probe form below.
+      const userPayload = await fetchUserProfile(tokenPayload.access_token);
+
+      const sessionPayload = {
+        access_token: tokenPayload.access_token,
+        refresh_token: tokenPayload.refresh_token,
+        scope: tokenPayload.scope,
+        open_id: tokenPayload.open_id,
+        expires_in: tokenPayload.expires_in,
+        refresh_expires_in: tokenPayload.refresh_expires_in,
+        user: userPayload.data?.user || {},
+        authorized_at: new Date().toISOString()
+      };
+
+      const signedSession = encodeSignedPayload(sessionPayload, businessConfig.sessionSecret);
+      redirect(response, "/", {
+        "Set-Cookie": makeCookie(BUSINESS_TOKENS_COOKIE, signedSession, {
+          maxAge: 60 * 60 * 24,
+          secure: isSecure
+        })
+      });
+    } catch (callbackError) {
+      send(
+        response,
+        500,
+        renderErrorPage(
+          "Business/Accounts API callback handling failed",
+          callbackError.message,
+          JSON.stringify(callbackError.payload || {}, null, 2)
+        )
+      );
+    }
+    return;
+  }
+
+  if (url.pathname === "/business/logout") {
+    redirect(response, "/", {
+      "Set-Cookie": clearCookie(BUSINESS_TOKENS_COOKIE)
+    });
+    return;
+  }
+
+  if (url.pathname === "/business/probe") {
+    if (!businessSession) {
+      redirect(response, "/");
+      return;
+    }
+
+    const probePath = url.searchParams.get("path") || "/v2/user/info/";
+    const probeMethod = (url.searchParams.get("method") || "GET").toUpperCase();
+    const probeAuth = url.searchParams.get("auth") === "bearer" ? "bearer" : "access-token";
+    const probeResult = await probeEndpoint(businessSession.access_token, {
+      pathAndQuery: probePath,
+      method: probeMethod,
+      authStyle: probeAuth
+    });
+
+    send(
+      response,
+      200,
+      renderHome({
+        config,
+        businessConfig,
+        baseUrl: getAbsoluteBase(request),
+        session,
+        videos: null,
+        businessSession,
+        probeResult,
+        loginError: null
+      })
+    );
+    return;
+  }
+
   if (url.pathname === "/api/session") {
     json(response, 200, {
       authenticated: Boolean(session),
@@ -565,9 +916,12 @@ async function handleRequest(request, response) {
     200,
     renderHome({
       config,
+      businessConfig,
       baseUrl: getAbsoluteBase(request),
       session,
       videos,
+      businessSession,
+      probeResult: null,
       loginError
     })
   );

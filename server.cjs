@@ -610,9 +610,9 @@ function renderBusinessSessionCard(session, probeResult) {
           params/response shape unverified:
         </p>
         <div class="button-row">
-          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/tt_user/token_info/get/")}&method=GET&auth=access-token">tt_user/token_info/get (no permission needed - try first)</a>
-          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/get/")}&method=GET&auth=access-token">business/get (profile - needs business_id)</a>
-          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/video/list/")}&method=GET&auth=access-token">business/video/list (needs business_id)</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/tt_user/token_info/get/")}&method=POST&auth=access-token">tt_user/token_info/get (no permission needed - try first)</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/get/")}&method=POST&auth=access-token">business/get (profile - needs business_id)</a>
+          <a class="button secondary" href="/business/probe?path=${encodeURIComponent("https://business-api.tiktok.com/open_api/v1.3/business/video/list/")}&method=POST&auth=access-token">business/video/list (needs business_id)</a>
         </div>
         <p class="muted">Presets against the already-confirmed Display API (open.tiktokapis.com), for comparison:</p>
         <div class="button-row">

@@ -282,7 +282,7 @@ async function fetchRecentVideos(accessToken) {
  * host/header style at all is exactly the open question this tool exists
  * to answer - don't assume either way before seeing a real response.
  */
-async function probeEndpoint(accessToken, { pathAndQuery, method, authStyle }) {
+async function probeEndpoint(accessToken, { pathAndQuery, method, authStyle, appId, appSecret }) {
   let url = pathAndQuery.startsWith("http")
     ? pathAndQuery
     : `https://open.tiktokapis.com${pathAndQuery.startsWith("/") ? "" : "/"}${pathAndQuery}`;
@@ -296,24 +296,34 @@ async function probeEndpoint(accessToken, { pathAndQuery, method, authStyle }) {
   let body;
 
   // Discovered empirically (2026-08-12): business-api.tiktok.com/open_api/v1.3
-  // endpoints reject requests missing an explicit `access_token` field even
-  // when the Access-Token header is present (tt_user/token_info/get/
-  // returned {"code":40002,"message":"access_token: Missing data for
-  // required field."} with only the header set). So for that auth style,
-  // always add access_token as a real request field too - as a query param
-  // for GET, in the JSON body for POST - never just in the header alone.
+  // endpoints reject requests missing explicit `access_token`/`app_id` fields
+  // even when the Access-Token header is present - tt_user/token_info/get/
+  // first returned {"code":40002,"message":"access_token: Missing data for
+  // required field."} with only the header set, then (after adding
+  // access_token) {"code":40002,"message":"app_id: Missing data for
+  // required field."}. Mirrors the js_sdk.AuthenticationApi.oauth2AdvertiserGet
+  // signature (app_id, secret, Access_Token) found earlier in TikTok's own
+  // SDK docs - so also send app_id/secret as real request fields for this
+  // auth style, not just the header. appSecret is only ever used server-side
+  // here, never sent to the browser.
   if (authStyle === "access-token") {
     try {
       const parsedUrl = new URL(url);
       if (httpMethod === "GET") {
         parsedUrl.searchParams.set("access_token", accessToken);
+        if (appId) parsedUrl.searchParams.set("app_id", appId);
+        if (appSecret) parsedUrl.searchParams.set("secret", appSecret);
         url = parsedUrl.toString();
       }
     } catch {
       // Malformed URL - let fetch() below surface the real error instead of guessing.
     }
     if (httpMethod === "POST") {
-      body = JSON.stringify({ access_token: accessToken });
+      body = JSON.stringify({
+        access_token: accessToken,
+        ...(appId ? { app_id: appId } : {}),
+        ...(appSecret ? { secret: appSecret } : {})
+      });
     }
   }
 
@@ -898,7 +908,9 @@ async function handleRequest(request, response) {
     const probeResult = await probeEndpoint(businessSession.access_token, {
       pathAndQuery: probePath,
       method: probeMethod,
-      authStyle: probeAuth
+      authStyle: probeAuth,
+      appId: businessConfig.clientKey,
+      appSecret: businessConfig.clientSecret
     });
 
     send(

@@ -938,6 +938,19 @@ async function handleRequest(request, response) {
     return;
   }
 
+  // Mirrors /api/session above, but for the Business/Accounts session - the
+  // homepage card only ever shows a truncated access/refresh token for
+  // display. Added 2026-08-12 so the full untruncated refresh_token (needed
+  // for TIKTOK_BUSINESS_REFRESH_TOKEN in the main project's .env) can be
+  // copied exactly, without guessing at what the "..." hid.
+  if (url.pathname === "/api/business-session") {
+    json(response, 200, {
+      authenticated: Boolean(businessSession),
+      session: businessSession || null
+    });
+    return;
+  }
+
   let videos = null;
   if (session) {
     const grantedScope = session.scope || "";
